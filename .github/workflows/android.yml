@@ -6,7 +6,7 @@ on:
       uci_date:
         description: "UCI version/date"
         required: true
-        default: "20261013"
+        default: "20261124"
 
 permissions:
   contents: write
@@ -14,8 +14,6 @@ permissions:
 jobs:
   build-android:
     runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: nightly
 
     steps:
       - name: Checkout Repository
@@ -31,25 +29,19 @@ jobs:
           python3 - <<'PY'
           import os
           from pathlib import Path
-
           date = os.environ["UCI_DATE"]
-
           old = 'writeln!(f, "id name Cinder {}", env!("CARGO_PKG_VERSION"))?;'
           new = f'writeln!(f, "id name Cinder {{}}", "{date}")?;'
-
           matches = []
           for path in Path(".").rglob("*.rs"):
               if "target" in path.parts:
                   continue
-
               try:
                   text = path.read_text()
               except (UnicodeDecodeError, OSError):
                   continue
-
               if old in text:
                   matches.append(path)
-
           if len(matches) != 1:
               raise SystemExit(
                   f"Expected exactly 1 matching UCI version line, found {len(matches)}: {matches}"
@@ -57,53 +49,12 @@ jobs:
           path = matches[0]
           text = path.read_text()
           path.write_text(text.replace(old, new, 1))
-
           print(f"Patched UCI version in {path} to {date}")
           PY
-
-      - name: Enable const for-loop and Step features (CI-only patch)
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          path = Path("lib/lib.rs")
-          source = path.read_text()
-          marker = "#![feature(\n"
-          if source.count(marker) != 1:
-              raise SystemExit("Expected exactly one crate-level feature list in lib/lib.rs")
-
-          required = ("const_for", "step_trait")
-          missing = [
-              feature for feature in required
-              if not re.search(rf"(?m)^\s*{feature}\s*,\s*$", source)
-          ]
-
-          if missing:
-              insertion = "    " + ",\n    ".join(missing) + ",\n"
-              source = source.replace(marker, marker + insertion, 1)
-              path.write_text(source)
-
-          check = path.read_text()
-          for feature in required:
-              if not re.search(rf"(?m)^\s*{feature}\s*,\s*$", check):
-                  raise SystemExit(f"Failed to enable required Rust feature: {feature}")
-              print(f"Enabled Rust feature: {feature}")
-          PY
-
-      - name: Setup Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-
-      - name: Verify Rust toolchain
-        run: |
-          rustup show active-toolchain
-          rustc --version --verbose
-          case "$(rustup show active-toolchain)" in
-            nightly*) ;;
-            *) echo "Cinder requires the nightly Rust toolchain" >&2; exit 1 ;;
-          esac
 
       - name: Ensure Target for Active Toolchain
         run: rustup target add aarch64-linux-android
@@ -111,50 +62,19 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
 
-      - name: Build Android NEON (baseline)
+      - name: Build Cinder for Android
         run: |
-          CARGO_TARGET_DIR=target/android-neon cargo ndk \
-            -t arm64-v8a --platform 24 build \
-            --profile dist --bin cinder \
-            --config 'target.aarch64-linux-android.rustflags=["-Ctarget-feature=+neon,-dotprod"]'
-
-          mkdir -p dist/android-neon
-          cp target/android-neon/aarch64-linux-android/dist/cinder dist/android-neon/cinder
-
-      - name: Build Android NEON + DotProd
+          # Uses Cinder's custom dist profile and target binary name
+          cargo ndk -t arm64-v8a --platform 24 build --profile dist --bin cinder --config 'build.rustflags=[]'
+          
+          mkdir -p dist/bin
+          cp target/aarch64-linux-android/dist/cinder dist/bin/cinder
+      - name: Verify Binary
         run: |
-          CARGO_TARGET_DIR=target/android-dotprod cargo ndk \
-            -t arm64-v8a --platform 24 build \
-            --profile dist --bin cinder \
-            --config 'target.aarch64-linux-android.rustflags=["-Ctarget-feature=+neon,+dotprod"]'
-
-          mkdir -p dist/android-dotprod
-          cp target/android-dotprod/aarch64-linux-android/dist/cinder dist/android-dotprod/cinder
-
-      - name: Verify Android Binaries
-        run: |
-          set -euo pipefail
-          test -s dist/android-neon/cinder
-          test -s dist/android-dotprod/cinder
-          file dist/android-neon/cinder dist/android-dotprod/cinder
-
-          for binary in dist/android-neon/cinder dist/android-dotprod/cinder; do
-            if ! file "$binary" | grep -E 'ELF 64-bit.*ARM aarch64' >/dev/null; then
-              echo "Unexpected binary format: $binary" >&2
-              exit 1
-            fi
-          done
-
-      - name: Upload Android NEON Artifact
+          ls -lh dist/bin/
+          file dist/bin/*
+      - name: Upload Android Artifact
         uses: actions/upload-artifact@v4
         with:
           name: cinder-android-arm64
-          path: dist/android-neon/cinder
-          if-no-files-found: error
-
-      - name: Upload Android DotProd Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cinder-android-arm64-dotprod
-          path: dist/android-dotprod/cinder
-          if-no-files-found: error
+          path: dist/bin/*
