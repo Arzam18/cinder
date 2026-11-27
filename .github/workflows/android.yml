@@ -36,7 +36,6 @@ jobs:
           new = f'writeln!(f, "id name Cinder {{}}", "{date}")?;'
 
           matches = []
-
           for path in Path(".").rglob("*.rs"):
               if "target" in path.parts:
                   continue
@@ -53,7 +52,6 @@ jobs:
               raise SystemExit(
                   f"Expected exactly 1 matching UCI version line, found {len(matches)}: {matches}"
               )
-
           path = matches[0]
           text = path.read_text()
           path.write_text(text.replace(old, new, 1))
@@ -72,21 +70,50 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
 
-      - name: Build Cinder for Android
+      - name: Build Android NEON (baseline)
         run: |
-          # Uses Cinder's custom dist profile and target binary name
-          cargo ndk -t arm64-v8a --platform 24 build --profile dist --bin cinder --config 'build.rustflags=[]'
-          
-          mkdir -p dist/bin
-          cp target/aarch64-linux-android/dist/cinder dist/bin/cinder
+          CARGO_TARGET_DIR=target/android-neon cargo ndk \
+            -t arm64-v8a --platform 24 build \
+            --profile dist --bin cinder \
+            --config 'target.aarch64-linux-android.rustflags=["-Ctarget-feature=+neon,-dotprod"]'
 
-      - name: Verify Binary
+          mkdir -p dist/android-neon
+          cp target/android-neon/aarch64-linux-android/dist/cinder dist/android-neon/cinder
+
+      - name: Build Android NEON + DotProd
         run: |
-          ls -lh dist/bin/
-          file dist/bin/*
+          CARGO_TARGET_DIR=target/android-dotprod cargo ndk \
+            -t arm64-v8a --platform 24 build \
+            --profile dist --bin cinder \
+            --config 'target.aarch64-linux-android.rustflags=["-Ctarget-feature=+neon,+dotprod"]'
 
-      - name: Upload Android Artifact
+          mkdir -p dist/android-dotprod
+          cp target/android-dotprod/aarch64-linux-android/dist/cinder dist/android-dotprod/cinder
+
+      - name: Verify Android Binaries
+        run: |
+          set -euo pipefail
+          test -s dist/android-neon/cinder
+          test -s dist/android-dotprod/cinder
+          file dist/android-neon/cinder dist/android-dotprod/cinder
+
+          for binary in dist/android-neon/cinder dist/android-dotprod/cinder; do
+            if ! file "$binary" | grep -E 'ELF 64-bit.*ARM aarch64' >/dev/null; then
+              echo "Unexpected binary format: $binary" >&2
+              exit 1
+            fi
+          done
+
+      - name: Upload Android NEON Artifact
         uses: actions/upload-artifact@v4
         with:
           name: cinder-android-arm64
-          path: dist/bin/*
+          path: dist/android-neon/cinder
+          if-no-files-found: error
+
+      - name: Upload Android DotProd Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinder-android-arm64-dotprod
+          path: dist/android-dotprod/cinder
+          if-no-files-found: error
