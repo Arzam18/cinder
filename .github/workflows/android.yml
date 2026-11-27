@@ -14,6 +14,8 @@ permissions:
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: nightly
 
     steps:
       - name: Checkout Repository
@@ -59,10 +61,19 @@ jobs:
           print(f"Patched UCI version in {path} to {date}")
           PY
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
         with:
           targets: aarch64-linux-android
+
+      - name: Verify Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+          case "$(rustup show active-toolchain)" in
+            nightly*) ;;
+            *) echo "Cinder requires the nightly Rust toolchain" >&2; exit 1 ;;
+          esac
 
       - name: Ensure Target for Active Toolchain
         run: rustup target add aarch64-linux-android
