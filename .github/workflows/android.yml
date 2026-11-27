@@ -61,7 +61,7 @@ jobs:
           print(f"Patched UCI version in {path} to {date}")
           PY
 
-      - name: Enable const Step support for Cinder (CI-only patch)
+      - name: Enable const for-loop and Step features (CI-only patch)
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -69,16 +69,26 @@ jobs:
 
           path = Path("lib/lib.rs")
           source = path.read_text()
+          marker = "#![feature(\n"
+          if source.count(marker) != 1:
+              raise SystemExit("Expected exactly one crate-level feature list in lib/lib.rs")
 
-          if re.search(r"(?m)^\s*step_trait\s*,?\s*$", source):
-              print("step_trait feature is already enabled")
-          else:
-              marker = "#![feature(\n"
-              if marker not in source:
-                  raise SystemExit("Could not find the crate-level feature list in lib/lib.rs")
-              source = source.replace(marker, marker + "    step_trait,\n", 1)
+          required = ("const_for", "step_trait")
+          missing = [
+              feature for feature in required
+              if not re.search(rf"(?m)^\s*{feature}\s*,\s*$", source)
+          ]
+
+          if missing:
+              insertion = "    " + ",\n    ".join(missing) + ",\n"
+              source = source.replace(marker, marker + insertion, 1)
               path.write_text(source)
-              print("Temporarily enabled step_trait in lib/lib.rs for this CI build")
+
+          check = path.read_text()
+          for feature in required:
+              if not re.search(rf"(?m)^\s*{feature}\s*,\s*$", check):
+                  raise SystemExit(f"Failed to enable required Rust feature: {feature}")
+              print(f"Enabled Rust feature: {feature}")
           PY
 
       - name: Setup Rust nightly
