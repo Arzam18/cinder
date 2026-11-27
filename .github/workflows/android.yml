@@ -61,6 +61,26 @@ jobs:
           print(f"Patched UCI version in {path} to {date}")
           PY
 
+      - name: Enable const Step support for Cinder (CI-only patch)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("lib/lib.rs")
+          source = path.read_text()
+
+          if re.search(r"(?m)^\s*step_trait\s*,?\s*$", source):
+              print("step_trait feature is already enabled")
+          else:
+              marker = "#![feature(\n"
+              if marker not in source:
+                  raise SystemExit("Could not find the crate-level feature list in lib/lib.rs")
+              source = source.replace(marker, marker + "    step_trait,\n", 1)
+              path.write_text(source)
+              print("Temporarily enabled step_trait in lib/lib.rs for this CI build")
+          PY
+
       - name: Setup Rust nightly
         uses: dtolnay/rust-toolchain@nightly
         with:
