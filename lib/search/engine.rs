@@ -1,5 +1,6 @@
+use crate::nnue::{Evaluator, Nnue};
 use crate::search::{ControlFlow::*, *};
-use crate::{chess::*, nnue::Evaluator, params::Params, simd::*, syzygy::Syzygy, util::*};
+use crate::{chess::*, params::Params, simd::*, syzygy::Syzygy, util::*};
 use bytemuck::{Zeroable, fill_zeroes, zeroed};
 use derive_more::with_trait::{Debug, Deref, DerefMut, Display, Error};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
@@ -192,7 +193,7 @@ impl MovePicker {
         for (&m, r) in self.assume().unrated_with_head(head) {
             let mut rating = 0.0;
 
-            let ctx = MoveContext::new(&ctx, pos, m);
+            let ctx = MoveContext::new_with(&ctx, pos, m);
             let history = searcher.local.histories.attacker.get(ctx);
             rating = Params::move_rating_history(0).mul_add(history, rating);
             let history = searcher.local.histories.defender.get(ctx);
@@ -298,45 +299,18 @@ impl<'a> Searcher<'a> {
 
     #[inline(always)]
     #[cfg_attr(feature = "no_panic", no_panic::no_panic)]
-    fn evaluate(&mut self) -> Value {
-        let zobrist = self.stack.pos.zobrists().hash;
-        let value = self.shared.vt.load(zobrist).unwrap_or_else(|| {
-            let value = self.stack.pos.evaluate().saturate();
-            self.shared.vt.store(zobrist, value);
-            value
-        });
-
-        let pos = &self.stack.pos;
-        let piece_counts = f32x8::from_array(array::from_fn(|i| match i.convert() {
-            Some(r) => pos.by_role(r).count().cast(),
-            None => 0.0,
-        }));
-
-        let piece_values = f32x8::load_or_default(Params::piece_values_scaling(..));
-        let material = piece_counts.mul(piece_values).reduce_sum() / self.shared.starting_material;
-
-        let halfmoves = pos.halfmove().cast::<f32>() / Halfmove::MAX.cast::<f32>();
-        let mut scale = halfmoves.lerp(*Params::halfmove_scaling(0), *Params::halfmove_scaling(1));
-        scale *= material.lerp(*Params::material_scaling(0), *Params::material_scaling(1));
-        scale.mul_add(value.cast(), self.correction()).saturate()
-    }
-
-    #[inline(always)]
-    #[cfg_attr(feature = "no_panic", no_panic::no_panic)]
     fn update_history(&mut self, depth: f32, best: Move, moves: &RatedMoves) {
-        let bonus = Params::history_bonus(0)
-            .mul_add(depth, *Params::history_bonus(1))
-            .min(*Params::history_bonus(2));
-
-        let malus = Params::history_malus(0)
-            .mul_add(depth, *Params::history_malus(1))
-            .max(*Params::history_malus(2));
-
         let pos = &self.stack.pos;
-        let ctx = PositionContext::new(pos);
+        let best_ctx = MoveContext::new(pos, best);
         let continuations = pos.ply().cast::<usize>().min(2);
 
-        let best_ctx = MoveContext::new(&ctx, pos, best);
+        let gamma = *Params::history_bonus(0);
+        let delta = *Params::history_bonus(1);
+        let bonus = depth.mul_add(gamma, delta).clip(
+            *Params::history_bonus_limits(0),
+            *Params::history_bonus_limits(1),
+        );
+
         self.local.histories.attacker.update(best_ctx, bonus);
         self.local.histories.defender.update(best_ctx, bonus);
         self.local.histories.butterfly.update(best_ctx, bonus);
@@ -347,15 +321,32 @@ impl<'a> Searcher<'a> {
             }
         }
 
-        for m in moves.iter().take_while(|m| **m != best) {
-            let ctx = MoveContext::new(&ctx, pos, *m);
-            self.local.histories.attacker.update(ctx, malus);
-            self.local.histories.defender.update(ctx, malus);
-            self.local.histories.butterfly.update(ctx, malus);
+        let gamma = *Params::history_malus(0);
+        let delta = *Params::history_malus(1);
+        let malus = depth.mul_add(gamma, delta).clip(
+            *Params::history_malus_limits(0),
+            *Params::history_malus_limits(1),
+        );
 
-            if best_ctx.is_quiet && ctx.is_quiet {
-                for i in 0..continuations {
-                    self.stack.continuation(i + 1).update(ctx, malus);
+        let mut decay = 1.0;
+        for m in moves.iter().take_while(|m| **m != best) {
+            let ctx = MoveContext::new_with(&best_ctx, pos, *m);
+
+            if !ctx.is_quiet {
+                self.local.histories.attacker.update(ctx, malus);
+                self.local.histories.defender.update(ctx, malus);
+                self.local.histories.butterfly.update(ctx, malus);
+            } else {
+                let decayed_malus = malus / decay;
+                decay += Params::history_malus_decay(0);
+                self.local.histories.attacker.update(ctx, decayed_malus);
+                self.local.histories.defender.update(ctx, decayed_malus);
+                self.local.histories.butterfly.update(ctx, decayed_malus);
+
+                if best_ctx.is_quiet {
+                    for i in 0..continuations {
+                        self.stack.continuation(i + 1).update(ctx, decayed_malus);
+                    }
                 }
             }
         }
@@ -435,6 +426,31 @@ impl<'a> Searcher<'a> {
         }
 
         correction
+    }
+
+    #[inline(always)]
+    #[cfg_attr(feature = "no_panic", no_panic::no_panic)]
+    fn evaluate(&mut self, correction: f32) -> Value {
+        let zobrist = self.stack.pos.zobrists().hash;
+        let value = self.shared.vt.load(zobrist).unwrap_or_else(|| {
+            let value = self.stack.pos.evaluate().saturate();
+            self.shared.vt.store(zobrist, value);
+            value
+        });
+
+        let pos = &self.stack.pos;
+        let piece_counts = f32x8::from_array(array::from_fn(|i| match i.convert() {
+            Some(r) => pos.by_role(r).count().cast(),
+            None => 0.0,
+        }));
+
+        let piece_values = f32x8::load_or_default(Params::piece_values_scaling(..));
+        let material = piece_counts.mul(piece_values).reduce_sum() / self.shared.starting_material;
+
+        let halfmoves = pos.halfmove().cast::<f32>() / Halfmove::MAX.cast::<f32>();
+        let mut scale = halfmoves.lerp(*Params::halfmove_scaling(0), *Params::halfmove_scaling(1));
+        scale *= material.lerp(*Params::material_scaling(0), *Params::material_scaling(1));
+        scale.mul_add(value.cast(), correction).saturate()
     }
 
     #[inline(always)]
@@ -577,7 +593,8 @@ impl<'a> Searcher<'a> {
             return Ok(Pv::empty(alpha));
         }
 
-        self.stack.values[ply] = self.evaluate();
+        let correction = self.correction();
+        self.stack.values[ply] = self.evaluate(correction);
         let transposition = self.transposition();
         if !IS_PV && let Some(t) = transposition {
             let (lower, upper) = t.score.range(ply).into_inner();
@@ -709,7 +726,8 @@ impl<'a> Searcher<'a> {
             return Ok(Pv::empty(alpha));
         }
 
-        self.stack.values[ply] = self.evaluate();
+        let correction = self.correction();
+        self.stack.values[ply] = self.evaluate(correction);
         let transposition = self.transposition();
         if !IS_PV && self.stack.pos.halfmove().cast::<f32>() <= *Params::tt_cutoff_hm_limit(0) {
             if let Some(t) = transposition.filter(|t| t.depth.cast::<f32>() >= depth) {
@@ -755,7 +773,13 @@ impl<'a> Searcher<'a> {
                     return Ok(tpos.transpose(ply).truncate());
                 }
 
-                (lower, upper)
+                if !IS_PV {
+                    (Score::lower(), Score::upper())
+                } else if lower.is_winning() {
+                    (lower, Score::upper())
+                } else {
+                    (Score::lower(), upper)
+                }
             }
         };
 
@@ -770,9 +794,7 @@ impl<'a> Searcher<'a> {
         let depth = depth.max(1.0);
         let alpha = alpha.max(lower);
         let is_improving = self.stack.improvement() > 0;
-        if alpha >= beta || upper <= alpha || lower >= beta {
-            return Ok(Pv::empty(stand_pat).clip(lower, upper));
-        } else if !IS_PV && !is_check {
+        if !IS_PV && !is_check {
             if alpha.get().abs() < 1000 && depth < *Params::razoring_depth_limit(0) {
                 let margin = convolve([
                     (1.0, Params::razoring_scalar(..)),
@@ -782,21 +804,27 @@ impl<'a> Searcher<'a> {
                 if value + margin.cast::<i16>() <= alpha {
                     let pv = self.qnw(beta, false)?;
                     if pv <= alpha {
-                        return Ok(pv.clip(lower, upper).truncate());
+                        return Ok(pv.truncate());
                     }
                 }
             }
 
             if !beta.is_losing() && depth < *Params::rfp_depth_limit(0) && !was_pv {
+                let correction = correction.abs();
+                let gamma = *Params::rfp_margin_corrplexity_model(0);
+                let delta = *Params::rfp_margin_corrplexity_model(1);
+                let corrplexity = correction * correction.mul_add(gamma, delta).sigmoid();
+
                 let margin = convolve([
                     (1.0, Params::rfp_margin_scalar(..)),
                     (depth, Params::rfp_margin_depth(..)),
                     (is_improving.cast(), Params::rfp_margin_is_improving(..)),
+                    (corrplexity, Params::rfp_margin_corrplexity(..)),
                 ]);
 
-                if value - margin.cast::<i16>() >= beta {
+                if value - margin.max(0.0).cast::<i16>() >= beta {
                     let blended = Params::rfp_lerp(0).lerp(beta.cast::<f32>(), value.cast::<f32>());
-                    return Ok(Pv::empty(blended.saturate()).clip(lower, upper));
+                    return Ok(Pv::empty(blended.saturate()));
                 }
             }
 
@@ -853,7 +881,7 @@ impl<'a> Searcher<'a> {
                         if pv >= beta && !pv.is_winning() {
                             if self.stack.nmr_min_ply > 0 || depth < *Params::nmv_depth_limit(0) {
                                 self.stack.nmr_prior[ply] += 1;
-                                return Ok(pv.clip(lower, upper).truncate());
+                                return Ok(pv.truncate());
                             }
 
                             let gamma = *Params::nmv_draft(0);
@@ -865,7 +893,7 @@ impl<'a> Searcher<'a> {
 
                             if verified? >= beta {
                                 self.stack.nmr_prior[ply] += 1;
-                                return Ok(pv.clip(lower, upper).truncate());
+                                return Ok(pv.truncate());
                             }
                         }
                     }
@@ -909,7 +937,6 @@ impl<'a> Searcher<'a> {
 
                     drop(next);
                     if pv >= pc_beta {
-                        let pv = pv.clip(lower, upper);
                         let score = ScoreBound::new(alpha..beta, pv.score(), ply);
                         let depth = Params::probcut_depth_bonus(0).add(pc_depth).saturate();
                         let tpos = Transposition::new(score, depth, Some(m), IS_PV || was_pv);
@@ -945,7 +972,7 @@ impl<'a> Searcher<'a> {
                             let pv = -next.nw(se_depth - 1.0, -se_beta + 1, !is_cut)?;
                             se_score = pv.score().max(se_score);
                             if se_score.min(se_beta) >= beta {
-                                return Ok(pv.clip(lower, upper).truncate().transpose(m));
+                                return Ok(pv.truncate().transpose(m));
                             } else if se_score >= se_beta {
                                 break;
                             }
@@ -980,7 +1007,7 @@ impl<'a> Searcher<'a> {
                     !IS_PV && !is_cut,
                 )?;
 
-                (m, pv.raise(lower))
+                (m, pv)
             }
         };
 
@@ -1028,17 +1055,30 @@ impl<'a> Searcher<'a> {
                 }
             }
 
-            let ctx = MoveContext::new(&PositionContext::new(pos), pos, m);
+            let correction = correction.abs();
+            let gamma = *Params::lmr_corrplexity_model(0);
+            let delta = *Params::lmr_corrplexity_model(1);
+            let corrplexity = correction * correction.mul_add(gamma, delta).sigmoid();
+            lmr = Params::lmr_corrplexity(0).mul_add(corrplexity, lmr);
+
+            let ctx = MoveContext::new(pos, m);
             let butterfly = self.local.histories.butterfly.get(ctx);
-            let counter = match pos.ply().get() {
-                1.. => self.stack.continuation(1).filter(|_| ctx.is_quiet).get(ctx),
-                ..1 => 0.0,
-            };
+            lmr = Params::lmr_butterfly(0).mul_add(butterfly, lmr);
+
+            let is_quiet = ctx.is_quiet;
+            if is_quiet && pos.ply() > 0 {
+                let counter = self.stack.continuation(1).get(ctx);
+                lmr = Params::lmr_counter(0).mul_add(counter, lmr);
+            }
+
+            if is_quiet && pos.ply() > 1 {
+                let followup = self.stack.continuation(2).get(ctx);
+                lmr = Params::lmr_followup(0).mul_add(followup, lmr);
+            }
 
             let mut next = self.next(Some(m));
             let gives_check = next.stack.pos.is_check();
             let raised_alpha = tail >= alpha;
-            let is_quiet = ctx.is_quiet;
 
             lmr += convolve([
                 (1.0, Params::lmr_not_root(..)),
@@ -1057,9 +1097,6 @@ impl<'a> Searcher<'a> {
                 (raised_alpha.cast(), Params::lmr_raised_alpha(..)),
             ]);
 
-            lmr = Params::lmr_history(0).mul_add(butterfly, lmr);
-            lmr = Params::lmr_continuation(0).mul_add(counter, lmr);
-
             let next_depth = (depth - 1.0).max(0.0);
             let lmr = Params::lmr_extension(0).max(lmr).min(next_depth);
             let mut pv = -next.nw(next_depth - lmr, -alpha, true)?.truncate();
@@ -1077,10 +1114,7 @@ impl<'a> Searcher<'a> {
             }
         }
 
-        if tail >= beta {
-            self.stack.cuts[ply] += 1;
-        }
-
+        tail = tail.clip(lower, upper);
         if tail >= beta && !tail.is_decisive() && !alpha.is_decisive() {
             let s = tail.cast();
             let b = beta.cast();
@@ -1088,13 +1122,13 @@ impl<'a> Searcher<'a> {
             tail = tail.clip(beta, t.lerp(b, s).saturate());
         }
 
-        let tail = tail.lower(upper);
         let score = ScoreBound::new(alpha..beta, tail.score(), ply);
         let tpos = Transposition::new(score, depth.saturate(), Some(head), IS_PV || was_pv);
         self.shared.tt.store(self.stack.pos.zobrists().hash, tpos);
 
         if matches!(score, ScoreBound::Lower(_)) {
             self.update_history(depth, head, moves.assume());
+            self.stack.cuts[ply] += 1;
             if head.is_quiet() {
                 self.stack.killers[ply].insert(head);
             }
@@ -1132,7 +1166,8 @@ impl<'a> Searcher<'a> {
             _ => moves.sorted(self, None).next().assume(),
         };
 
-        self.stack.values[0] = self.evaluate();
+        let correction = self.correction();
+        self.stack.values[0] = self.evaluate(correction);
         self.stack.attention = self.ctrl.attention(head);
 
         let mut next = self.next(Some(head));
@@ -1146,16 +1181,25 @@ impl<'a> Searcher<'a> {
                 s => s.max(alpha),
             };
 
-            let pos = &self.stack.pos;
-            let ctx = MoveContext::new(&PositionContext::new(pos), pos, m);
-            let butterfly = self.local.histories.butterfly.get(ctx);
             self.stack.attention = self.ctrl.attention(m);
 
-            let mut next = self.next(Some(m));
+            let pos = &self.stack.pos;
             let mut lmr = Self::lmr(depth, index.cast());
+
+            let correction = correction.abs();
+            let gamma = *Params::lmr_corrplexity_model(0);
+            let delta = *Params::lmr_corrplexity_model(1);
+            let corrplexity = correction * correction.mul_add(gamma, delta).sigmoid();
+            lmr = Params::lmr_corrplexity(0).mul_add(corrplexity, lmr);
+
+            let ctx = MoveContext::new(pos, m);
+            let butterfly = self.local.histories.butterfly.get(ctx);
+            lmr = Params::lmr_butterfly(0).mul_add(butterfly, lmr);
+
+            let mut next = self.next(Some(m));
             let gives_check = next.stack.pos.is_check();
             let raised_alpha = tail >= alpha;
-            let is_quiet = m.is_quiet();
+            let is_quiet = ctx.is_quiet;
 
             lmr += convolve([
                 (1.0, Params::lmr_is_root(..)),
@@ -1165,8 +1209,6 @@ impl<'a> Searcher<'a> {
                 (gives_check.cast(), Params::lmr_gives_check(..)),
                 (raised_alpha.cast(), Params::lmr_raised_alpha(..)),
             ]);
-
-            lmr = Params::lmr_history(0).mul_add(butterfly, lmr);
 
             let next_depth = (depth - 1.0).max(0.0);
             let lmr = lmr.max(0.0).min(next_depth);
@@ -1537,6 +1579,11 @@ impl Engine {
 
             *local.get(idx).assume().get() = zeroed();
         });
+
+        Nnue::populate();
+        self.shared.tt.collapse();
+        self.shared.vt.collapse();
+        self.local.collapse();
     }
 
     /// Initiates a [`Search`].
