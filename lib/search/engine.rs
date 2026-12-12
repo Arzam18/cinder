@@ -1,16 +1,15 @@
-use crate::nnue::{Evaluator, Nnue};
+use crate::nnue::{Evaluator, Nnue, Score, Value};
 use crate::search::{ControlFlow::*, *};
 use crate::{chess::*, params::Params, simd::*, syzygy::Syzygy, util::*};
 use bytemuck::{Zeroable, fill_zeroes, zeroed};
 use derive_more::with_trait::{Debug, Deref, DerefMut, Display, Error};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use futures::stream::{FusedStream, Stream, StreamExt};
-use std::debug_assert_matches;
 use std::ops::{Add, Mul, Range, Sub};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use std::{array, path::Path, pin::Pin, ptr::NonNull, slice, str::FromStr};
-use std::{cell::SyncUnsafeCell, hint::unreachable_unchecked, mem::MaybeUninit};
+use std::{array, debug_assert_matches, path::Path, pin::Pin, ptr::NonNull, slice, str::FromStr};
+use std::{cell::SyncUnsafeCell, cmp::Ordering, hint::unreachable_unchecked, mem::MaybeUninit};
 
 #[cfg(test)]
 use proptest::prelude::*;
@@ -81,7 +80,7 @@ struct Stack {
     continuation: [Option<NonNull<PieceToHistory>>; Ply::LEN],
     correction: [Option<NonNull<Correction<1>>>; Ply::LEN],
     killers: [Killers; Ply::LEN],
-    values: [Value; Ply::LEN],
+    value: [Value; Ply::LEN],
     cuts: [u32; Ply::LEN],
 }
 
@@ -97,7 +96,7 @@ impl Stack {
             continuation: zeroed(),
             correction: zeroed(),
             killers: zeroed(),
-            values: zeroed(),
+            value: zeroed(),
             cuts: zeroed(),
         }
     }
@@ -120,17 +119,17 @@ impl Stack {
 
     #[inline(always)]
     #[cfg_attr(feature = "no_panic", no_panic::no_panic)]
-    fn value(&self, i: usize) -> Score {
+    fn zobrists(&self, i: usize) -> &Zobrists {
         let idx = self.pos.ply().cast::<usize>().wrapping_sub(i);
-        // IMPORTANT: widen to Score to avoid mate blindness!
-        self.values.get(idx).assume().saturate()
+        self.pos[idx].zobrists()
     }
 
     #[inline(always)]
     #[cfg_attr(feature = "no_panic", no_panic::no_panic)]
-    fn zobrists(&self, i: usize) -> &Zobrists {
+    fn value(&self, i: usize) -> Score {
         let idx = self.pos.ply().cast::<usize>().wrapping_sub(i);
-        self.pos[idx].zobrists()
+        // IMPORTANT: widen to Score to avoid mate blindness!
+        unsafe { Score::new(self.value.get_unchecked(idx).get()) }
     }
 
     #[inline(always)]
@@ -458,7 +457,7 @@ impl<'a> Searcher<'a> {
     fn transposition(&self) -> Option<Transposition> {
         let pos = &self.stack.pos;
         let hm = pos.halfmove();
-        let zobrist = pos.zobrists().hash;
+        let zobrist = pos.zobrists().tt();
         let tpos = self.shared.tt.load(zobrist)?.downgrade(hm);
         tpos.best.is_none_or(|m| pos.is_legal(m)).then_some(tpos)
     }
@@ -526,7 +525,7 @@ impl<'a> Searcher<'a> {
 
         self.stack.pos.push(m);
         self.shared.vt.prefetch(self.stack.pos.zobrists().hash);
-        self.shared.tt.prefetch(self.stack.pos.zobrists().hash);
+        self.shared.tt.prefetch(self.stack.pos.zobrists().tt());
 
         RecursionGuard(self)
     }
@@ -575,7 +574,7 @@ impl<'a> Searcher<'a> {
     ) -> Result<Pv<0>, Interrupted> {
         self.stack.attention.update(1);
         let ply = self.stack.pos.ply();
-        if self.ctrl.check(zeroed(), ply, &self.stack.pv) == Abort {
+        if self.ctrl.visit(ply, &self.stack.pv) == Abort {
             return Err(Interrupted);
         }
 
@@ -593,10 +592,10 @@ impl<'a> Searcher<'a> {
             return Ok(Pv::empty(alpha));
         }
 
+        let tpos = self.transposition();
         let correction = self.correction();
-        self.stack.values[ply] = self.evaluate(correction);
-        let transposition = self.transposition();
-        if !IS_PV && let Some(t) = transposition {
+        self.stack.value[ply] = self.evaluate(correction);
+        if !IS_PV && let Some(t) = tpos {
             let (lower, upper) = t.score.range(ply).into_inner();
             if upper <= alpha || lower >= beta {
                 return Ok(t.transpose(ply).truncate());
@@ -605,7 +604,7 @@ impl<'a> Searcher<'a> {
 
         let value = self.stack.value(0);
         let is_check = self.stack.pos.is_check();
-        let stand_pat = match transposition {
+        let stand_pat = match tpos {
             _ if is_check => Score::lower(),
             Some(t) if t.score.bound(ply).is_decisive() => value,
             Some(t) if !t.score.range(ply).contains(&value) => t.score.bound(ply),
@@ -630,8 +629,8 @@ impl<'a> Searcher<'a> {
             };
         }
 
-        let tt_move = transposition.and_then(|t| t.best.filter(|m| is_check || m.is_noisy()));
-        let was_pv = transposition.is_some_and(|t| t.was_pv);
+        let tt_move = tpos.and_then(|t| t.best.filter(|m| is_check || m.is_noisy()));
+        let was_pv = tpos.is_some_and(|t| t.was_pv);
 
         let mut moves = MovePicker::PendingQuiescent;
         let (mut head, mut tail) = match tt_move.or_else(|| moves.sorted(self, None).next()) {
@@ -692,7 +691,7 @@ impl<'a> Searcher<'a> {
 
         let best = (tail.score() > stand_pat).then_some(head);
         let tpos = Transposition::new(score, zeroed(), best, IS_PV || was_pv);
-        self.shared.tt.store(self.stack.pos.zobrists().hash, tpos);
+        self.shared.tt.store(self.stack.pos.zobrists().tt(), tpos);
         Ok(tail.transpose(head))
     }
 
@@ -708,7 +707,7 @@ impl<'a> Searcher<'a> {
 
         self.stack.attention.update(1);
         let ply = self.stack.pos.ply();
-        if self.ctrl.check(depth.saturate(), ply, &self.stack.pv) == Abort {
+        if self.ctrl.visit(ply, &self.stack.pv) == Abort {
             return Err(Interrupted);
         }
 
@@ -726,11 +725,11 @@ impl<'a> Searcher<'a> {
             return Ok(Pv::empty(alpha));
         }
 
+        let tpos = self.transposition();
         let correction = self.correction();
-        self.stack.values[ply] = self.evaluate(correction);
-        let transposition = self.transposition();
+        self.stack.value[ply] = self.evaluate(correction);
         if !IS_PV && self.stack.pos.halfmove().cast::<f32>() <= *Params::tt_cutoff_hm_limit(0) {
-            if let Some(t) = transposition.filter(|t| t.depth.cast::<f32>() >= depth) {
+            if let Some(t) = tpos.filter(|t| t.depth.cast::<f32>() >= depth) {
                 let (lower, upper) = t.score.range(ply).into_inner();
                 if upper <= alpha || (is_cut && lower >= beta) {
                     return Ok(t.transpose(ply).truncate());
@@ -740,7 +739,7 @@ impl<'a> Searcher<'a> {
 
         let value = self.stack.value(0);
         let is_check = self.stack.pos.is_check();
-        let stand_pat = match transposition {
+        let stand_pat = match tpos {
             _ if is_check => Score::lower(),
             Some(t) if !t.score.range(ply).contains(&value) => t.score.bound(ply),
             _ => value,
@@ -758,7 +757,7 @@ impl<'a> Searcher<'a> {
         self.stack.cuts[ply + 2] = 0;
 
         let is_all = !IS_PV && !is_cut;
-        let was_pv = transposition.is_some_and(|t| t.was_pv);
+        let was_pv = tpos.is_some_and(|t| t.was_pv);
         let (lower, upper) = match self.shared.syzygy.wdl_after_zeroing(&self.stack.pos) {
             None => (Score::lower(), Score::upper()),
             Some(wdl) => {
@@ -766,10 +765,10 @@ impl<'a> Searcher<'a> {
                 let score = ScoreBound::new(bounds, wdl.to_score(ply), ply);
                 let (lower, upper) = score.range(ply).into_inner();
                 if lower >= upper || upper <= alpha || lower >= beta {
-                    let best = transposition.and_then(|t| t.best);
+                    let best = tpos.and_then(|t| t.best);
                     let depth = Params::tb_depth_bonus(0).add(depth).saturate();
                     let tpos = Transposition::new(score, depth, best, IS_PV || was_pv);
-                    self.shared.tt.store(self.stack.pos.zobrists().hash, tpos);
+                    self.shared.tt.store(self.stack.pos.zobrists().tt(), tpos);
                     return Ok(tpos.transpose(ply).truncate());
                 }
 
@@ -783,7 +782,7 @@ impl<'a> Searcher<'a> {
             }
         };
 
-        if !is_check && transposition.is_none() {
+        if !is_check && tpos.is_none() {
             depth += convolve([
                 (1.0, Params::iir_scalar(..)),
                 (is_all.cast(), Params::iir_is_all(..)),
@@ -823,12 +822,12 @@ impl<'a> Searcher<'a> {
                 ]);
 
                 if value - margin.max(0.0).cast::<i16>() >= beta {
-                    let blended = Params::rfp_lerp(0).lerp(beta.cast::<f32>(), value.cast::<f32>());
+                    let blended = Params::rfp_lerp(0).lerp(beta.cast(), value.cast());
                     return Ok(Pv::empty(blended.saturate()));
                 }
             }
 
-            if let Some(t) = transposition {
+            if let Some(t) = tpos {
                 if !beta.is_losing() && !stand_pat.is_winning() && is_cut {
                     if depth < t.depth.cast::<f32>() + Params::fhp_depth_limit(0) {
                         let margin = convolve([
@@ -901,28 +900,25 @@ impl<'a> Searcher<'a> {
             }
         }
 
-        let tt_move = transposition.and_then(|t| t.best);
-        let is_fl = transposition.is_some_and(|t| t.score.upper(ply) <= alpha);
-        let is_fh = transposition.is_some_and(|t| t.score.lower(ply) >= beta);
-        let was_all = transposition.is_some_and(|t| matches!(t.score, ScoreBound::Upper(_)));
-        let was_cut = transposition.is_some_and(|t| matches!(t.score, ScoreBound::Lower(_)));
+        let tt_move = tpos.and_then(|t| t.best);
         let was_quiet = tt_move.is_none_or(Move::is_quiet);
 
         let mut moves = MovePicker::PendingAll;
-        if let Some(t) = transposition {
-            let gamma = *Params::probcut_depth(0);
-            let delta = *Params::probcut_depth(1);
-            let pc_depth = gamma.mul_add(depth, delta);
+        if is_cut && !is_check && !beta.is_decisive() && depth >= *Params::probcut_depth_limit(0) {
+            let gamma = *Params::probcut_depth_is_improving(0);
+            let delta = *Params::probcut_depth_is_improving(1);
+            let pc_depth = depth + gamma.mul_add(is_improving.cast(), delta);
 
-            let gamma = *Params::probcut_margin_depth(0);
-            let delta = *Params::probcut_margin_depth(1);
-            let mut margin = gamma.mul_add(depth, delta);
-            margin = Params::probcut_margin_is_improving(0).mul_add(is_improving.cast(), margin);
-            let pc_beta = beta + margin.cast::<i16>();
+            let gamma = *Params::probcut_margin_is_improving(0);
+            let delta = *Params::probcut_margin_is_improving(1);
+            let pc_beta = beta + gamma.mul_add(is_improving.cast(), delta).cast::<i16>();
 
-            let max_depth = t.depth.cast::<f32>() + Params::probcut_depth_bounds(1);
-            let depth_bounds = *Params::probcut_depth_bounds(0)..max_depth;
-            if is_fh && was_cut && !was_quiet && depth_bounds.contains(&depth) {
+            let should_cut = tpos.map_or(value >= beta, |t| {
+                let score = t.score.bound(ply);
+                !was_quiet && !score.is_decisive() && score >= pc_beta
+            });
+
+            if should_cut && !pc_beta.is_decisive() {
                 for m in moves.sorted(self, tt_move) {
                     let margin = pc_beta - value;
                     if m.is_quiet() || !self.stack.pos.is_gaining(m, margin.cast()) {
@@ -930,29 +926,37 @@ impl<'a> Searcher<'a> {
                     }
 
                     let mut next = self.next(Some(m));
-                    let pv = match -next.qnw(-pc_beta + 1, false)? {
-                        pv if pv < pc_beta => continue,
-                        _ => -next.nw(pc_depth - 1.0, -pc_beta + 1, false)?,
+                    let pv = match -next.qnw(-pc_beta + 1, !is_cut)? {
+                        pv if pv < pc_beta || pc_depth < 2.0 => pv,
+                        _ => -next.nw(pc_depth - 1.0, -pc_beta + 1, !is_cut)?,
                     };
 
                     drop(next);
                     if pv >= pc_beta {
-                        let score = ScoreBound::new(alpha..beta, pv.score(), ply);
-                        let depth = Params::probcut_depth_bonus(0).add(pc_depth).saturate();
+                        let depth = pc_depth.saturate();
+                        let score = ScoreBound::lower_bound(pv.score(), ply);
                         let tpos = Transposition::new(score, depth, Some(m), IS_PV || was_pv);
-                        self.shared.tt.store(self.stack.pos.zobrists().hash, tpos);
-                        return Ok(pv.truncate().transpose(m));
+                        self.shared.tt.store(self.stack.pos.zobrists().tt(), tpos);
+                        return if !pv.is_decisive() {
+                            Ok(Pv::empty(pv.score() - pc_beta + beta))
+                        } else {
+                            Ok(pv.truncate())
+                        };
                     }
                 }
             }
         }
 
+        let is_fl = tpos.is_some_and(|t| t.score.upper(ply) <= alpha);
+        let is_fh = tpos.is_some_and(|t| t.score.lower(ply) >= beta);
+        let was_all = tpos.is_some_and(|t| matches!(t.score, ScoreBound::Upper(_)));
+        let was_cut = tpos.is_some_and(|t| matches!(t.score, ScoreBound::Lower(_)));
         let (mut head, mut tail) = match tt_move.or_else(|| moves.sorted(self, None).next()) {
             None if is_check => return Ok(Pv::empty(Score::mated(ply))),
             None => return Ok(Pv::empty(Score::drawn())),
             Some(m) => {
                 let mut extension = 0f32;
-                if let Some(t) = transposition {
+                if let Some(t) = tpos {
                     let is_quiet = m.is_quiet();
                     let max_depth = t.depth.cast::<f32>() + Params::sext_depth_bounds(1);
                     let depth_bounds = *Params::sext_depth_bounds(0)..max_depth;
@@ -972,7 +976,7 @@ impl<'a> Searcher<'a> {
                             let pv = -next.nw(se_depth - 1.0, -se_beta + 1, !is_cut)?;
                             se_score = pv.score().max(se_score);
                             if se_score.min(se_beta) >= beta {
-                                return Ok(pv.truncate().transpose(m));
+                                return Ok(pv.truncate());
                             } else if se_score >= se_beta {
                                 break;
                             }
@@ -1124,7 +1128,7 @@ impl<'a> Searcher<'a> {
 
         let score = ScoreBound::new(alpha..beta, tail.score(), ply);
         let tpos = Transposition::new(score, depth.saturate(), Some(head), IS_PV || was_pv);
-        self.shared.tt.store(self.stack.pos.zobrists().hash, tpos);
+        self.shared.tt.store(self.stack.pos.zobrists().tt(), tpos);
 
         if matches!(score, ScoreBound::Lower(_)) {
             self.update_history(depth, head, moves.assume());
@@ -1152,14 +1156,10 @@ impl<'a> Searcher<'a> {
         self.stack.nmr_prior[1] = 0;
         self.stack.cuts[2] = 0;
 
-        let (alpha, beta) = (bounds.start, bounds.end);
-        if self.ctrl.check(depth.saturate(), zeroed(), &self.stack.pv) != Continue {
-            return Err(Interrupted);
-        }
-
         let pv_move = self.stack.pv.head();
         let is_check = self.stack.pos.is_check();
         let was_quiet = pv_move.is_none_or(Move::is_quiet);
+        let (alpha, beta) = (bounds.start, bounds.end);
 
         let mut head = match pv_move {
             Some(m) if moves.assume().contains(&m) => m,
@@ -1167,7 +1167,7 @@ impl<'a> Searcher<'a> {
         };
 
         let correction = self.correction();
-        self.stack.values[0] = self.evaluate(correction);
+        self.stack.value[0] = self.evaluate(correction);
         self.stack.attention = self.ctrl.attention(head);
 
         let mut next = self.next(Some(head));
@@ -1229,7 +1229,7 @@ impl<'a> Searcher<'a> {
 
         let score = ScoreBound::new(alpha..beta, tail.score(), zeroed());
         let tpos = Transposition::new(score, depth.saturate(), Some(head), true);
-        self.shared.tt.store(self.stack.pos.zobrists().hash, tpos);
+        self.shared.tt.store(self.stack.pos.zobrists().tt(), tpos);
 
         if matches!(score, ScoreBound::Lower(_)) {
             self.update_history(depth, head, moves.assume());
@@ -1255,20 +1255,44 @@ impl<'a> Searcher<'a> {
             moves.rate(self, self.stack.pv.head());
 
             for depth in Depth::iter() {
-                let mut reduction = 0.0;
-                let mut window = if self.stack.pv.head().is_some() {
-                    *Params::aw_width(0)
+                let score_trend = if self.ctrl.last_pv().head().is_some() {
+                    self.ctrl.last_pv().cmp(&self.stack.pv.truncate())
                 } else {
-                    f32::INFINITY
+                    Ordering::Equal
                 };
 
-                let mut lower = self.stack.pv.cast::<f32>() - window;
-                let mut upper = self.stack.pv.cast::<f32>() + window;
+                let is_pv_stable = self.ctrl.is_pv_stable(&self.stack.pv);
+                if self.ctrl.enter(depth, &self.stack.pv) != Continue {
+                    return;
+                }
+
+                let mut reduction = 0.0;
+                let center = self.stack.pv.cast::<f32>();
+                let mut window = self.stack.pv.head().map_or(f32::INFINITY, |_| {
+                    let scale = if is_pv_stable {
+                        *Params::aw_pv_stability(0)
+                    } else {
+                        *Params::aw_pv_stability(1)
+                    };
+
+                    let gamma = *Params::aw_baseline(0);
+                    let delta = *Params::aw_baseline(1);
+                    center.powi(2).mul_add(gamma, delta) * scale
+                });
+
+                let (lower_scale, upper_scale) = match score_trend {
+                    Ordering::Greater => (-1.0, *Params::aw_score_trend(1)),
+                    Ordering::Less => (*Params::aw_score_trend(0), 1.0),
+                    Ordering::Equal => (-1.0, 1.0),
+                };
+
+                let mut lower = window.mul_add(lower_scale, center);
+                let mut upper = window.mul_add(upper_scale, center);
 
                 loop {
-                    let bounds = lower.saturate()..upper.saturate();
+                    let (alpha, beta) = (lower.saturate(), upper.saturate());
                     let aw_depth = depth.cast::<f32>() - Params::aw_fh_reduction(2).min(reduction);
-                    let Ok(partial) = self.root(&mut moves, aw_depth, bounds) else {
+                    let Ok(partial) = self.root(&mut moves, aw_depth, alpha..beta) else {
                         let stats = Stats::new(
                             depth - 1,
                             self.ctrl.seldepth(),
@@ -1282,18 +1306,24 @@ impl<'a> Searcher<'a> {
                     };
 
                     match partial.score() {
-                        score if (-lower.saturate::<Score>()..Score::upper()).contains(&-score) => {
-                            window *= Params::aw_width(1);
+                        score if (-alpha..Score::upper()).contains(&-score) => {
                             upper = Params::aw_fl_lerp(0).lerp(lower, upper);
                             lower = score.cast::<f32>() - window;
+                            window *= Params::aw_stretch(1);
                             reduction *= Params::aw_fh_reduction(1);
                         }
 
-                        score if (upper.saturate::<Score>()..Score::upper()).contains(&score) => {
+                        score if (beta..Score::upper()).contains(&score) => {
                             self.stack.pv = partial;
-                            window *= Params::aw_width(2);
                             upper = score.cast::<f32>() + window;
-                            reduction += Params::aw_fh_reduction(0);
+                            lower = lower.max(beta.cast::<f32>() - window);
+                            window *= Params::aw_stretch(0);
+                            reduction = if !score.is_decisive() {
+                                reduction + Params::aw_fh_reduction(0)
+                            } else {
+                                0.0
+                            };
+
                             let stats = Stats::new(
                                 depth - 1,
                                 self.ctrl.seldepth(),
