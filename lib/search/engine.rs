@@ -1,6 +1,7 @@
 use crate::nnue::{Evaluator, Nnue, Score, Value};
 use crate::search::{ControlFlow::*, *};
-use crate::{chess::*, params::Params, simd::*, syzygy::Syzygy, util::*};
+use crate::syzygy::{Syzygy, Wdl};
+use crate::{chess::*, params::Params, simd::*, util::*};
 use bytemuck::{Zeroable, fill_zeroes, zeroed};
 use derive_more::with_trait::{Debug, Deref, DerefMut, Display, Error};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
@@ -686,7 +687,7 @@ impl<'a> Searcher<'a> {
         }
 
         let (mut alpha, beta) = self.mdp(bounds);
-        if self.stack.pos.has_upcoming_repetition() {
+        if alpha < Score::drawn() && self.stack.pos.has_upcoming_repetition() {
             alpha = alpha.max(Score::drawn());
         }
 
@@ -823,7 +824,7 @@ impl<'a> Searcher<'a> {
         }
 
         let (mut alpha, beta) = self.mdp(bounds);
-        if self.stack.pos.has_upcoming_repetition() {
+        if alpha < Score::drawn() && self.stack.pos.has_upcoming_repetition() {
             alpha = alpha.max(Score::drawn());
         }
 
@@ -1149,8 +1150,7 @@ impl<'a> Searcher<'a> {
             }
 
             let mut lmr = Self::lmr(depth, index);
-            let lmr_depth = (depth - lmr).max(0.0);
-
+            let lmr_depth = depth.sub(lmr).max(0.0);
             if !is_check && !gives_check && !tail.is_losing() {
                 if depth < *Params::futility_depth_limit(0) {
                     let futility = convolve([
@@ -1210,13 +1210,16 @@ impl<'a> Searcher<'a> {
                 tail >= alpha,
             ]);
 
-            let next_depth = (depth - 1.0).max(0.0);
-            let lmr = Params::lmr_extension(0).max(lmr).min(next_depth);
-            let mut pv = -next.nw(next_depth - lmr, -alpha, true)?.truncate();
-
-            if pv > alpha && lmr > *Params::lmr_threshold(0) {
-                pv = -next.nw(next_depth, -alpha, !is_cut)?.truncate();
-            }
+            let lmr = Params::lmr_extension(0).max(lmr);
+            let next_depth = depth.sub(1.0).max(0.0);
+            let mut pv = if next_depth - lmr < 1.0 && next_depth < 1.0 {
+                -next.qnw(-alpha, !is_cut)?.truncate()
+            } else {
+                match -next.nw(next_depth - lmr, -alpha, true)? {
+                    pv if pv <= alpha || lmr <= 0.0 => pv.truncate(),
+                    _ => -next.nw(next_depth, -alpha, !is_cut)?.truncate(),
+                }
+            };
 
             if pv > alpha && pv < beta {
                 pv = -next.ab::<IS_PV, _>(next_depth, -beta..-alpha, false)?;
@@ -1319,13 +1322,16 @@ impl<'a> Searcher<'a> {
                 tail >= alpha,
             ]);
 
-            let next_depth = (depth - 1.0).max(0.0);
-            let lmr = lmr.max(0.0).min(next_depth);
-            let mut pv = -next.nw(next_depth - lmr, -alpha, true)?.truncate();
-
-            if pv > alpha && lmr > *Params::lmr_threshold(0) {
-                pv = -next.nw(next_depth, -alpha, true)?.truncate();
-            }
+            let lmr = lmr.max(0.0);
+            let next_depth = depth.sub(1.0).max(0.0);
+            let mut pv = if next_depth - lmr < 1.0 && next_depth < 1.0 {
+                -next.qnw(-alpha, true)?.truncate()
+            } else {
+                match -next.nw(next_depth - lmr, -alpha, true)? {
+                    pv if pv <= alpha || lmr <= 0.0 => pv.truncate(),
+                    _ => -next.nw(next_depth, -alpha, true)?.truncate(),
+                }
+            };
 
             if pv > alpha && pv < beta {
                 pv = -next.ab::<true, _>(next_depth, -beta..-alpha, false)?;
@@ -1494,25 +1500,57 @@ impl<'e, 'p> Search<'e, 'p> {
         }
     }
 
+    /// Returns lower and upper WDL bounds accounting for halfmove clock.
+    fn wdl_bounds(&self, pos: &Position) -> Option<(Wdl, Wdl)> {
+        let dtz = self.engine.shared.syzygy.dtz(pos)?;
+        let wdl = Wdl::from(dtz);
+        let draw = match wdl {
+            Wdl::Win => Wdl::CursedWin,
+            Wdl::Loss => Wdl::BlessedLoss,
+            wdl => wdl,
+        };
+
+        let plies = 100 - dtz.get().abs();
+        match pos.halfmove().cast::<i16>().cmp(&plies) {
+            Ordering::Less => Some((wdl, wdl)),
+            Ordering::Greater => Some((draw, draw)),
+            Ordering::Equal => Some((wdl.min(draw), wdl.max(draw))),
+        }
+    }
+
     /// Moves to search.
     #[inline(always)]
     fn moves_to_search(&self) -> Moves {
         let mut moves = Moves::default();
         self.pos.moves_into(Bitboard::full(), &mut moves);
-        if let Some(dtz) = self.engine.shared.syzygy.dtz(self.pos) {
-            moves.retain(|m| {
-                let mut next = **self.pos;
-                next.play(*m);
-
-                if dtz > 0 && next.is_checkmate() {
-                    true // handles special case of mate near the 50th move horizon
-                } else if let Some(wdl) = self.engine.shared.syzygy.wdl(&next) {
-                    -wdl >= dtz.into()
-                } else {
-                    true // safety net for runtime errors
-                }
-            });
+        self.engine.shared.syzygy.reset_hits();
+        if moves.is_empty() {
+            return moves;
         }
+
+        let mut bounds = StaticSeq::<_, 255>::new();
+        let mut guaranteed = Wdl::Loss;
+        for m in &moves {
+            let mut next = **self.pos;
+            next.play(*m);
+            let (lower, upper) = if next.is_checkmate() {
+                (Wdl::Win, Wdl::Win)
+            } else if let Some((lower, upper)) = self.wdl_bounds(&next) {
+                (-upper, -lower)
+            } else {
+                (Wdl::Loss, Wdl::Win)
+            };
+
+            guaranteed = guaranteed.max(lower);
+            bounds.push(upper);
+        }
+
+        let mut index = 0;
+        moves.retain(|_| {
+            let keep = bounds[index] >= guaranteed;
+            index += 1;
+            keep
+        });
 
         moves
     }
@@ -1575,7 +1613,6 @@ impl Stream for Search<'_, '_> {
             let (tx, rx) = unbounded();
             search.channel = Some(rx);
 
-            search.engine.shared.syzygy.reset_hits();
             let pos: &Evaluator = unsafe { &*(&raw const *search.pos) };
             let ctrl: &GlobalControl = unsafe { &*(&raw const search.ctrl) };
             let executor: &mut Executor = unsafe { &mut *(&raw mut search.engine.executor) };
@@ -1584,16 +1621,13 @@ impl Stream for Search<'_, '_> {
                 unsafe { &*(&raw mut *search.engine.local as *const _) };
 
             let moves = search.moves_to_search();
-            if matches!((moves.len(), ctrl.has_clock()), (0, _) | (1, true)) {
-                let pv = if let Some(m) = moves.iter().next() {
-                    Pv::new(Score::drawn(), Line::singular(*m))
-                } else if pos.is_check() {
-                    Pv::empty(Score::mated(zeroed()))
+            if moves.is_empty() {
+                search.result = if pos.is_check() {
+                    Pv::empty(Score::mated(zeroed())).into()
                 } else {
-                    Pv::empty(Score::drawn())
+                    Pv::empty(Score::drawn()).into()
                 };
 
-                search.result = pv.into();
                 return Poll::Ready(Some(search.result));
             }
 
